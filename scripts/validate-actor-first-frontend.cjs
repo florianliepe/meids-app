@@ -40,7 +40,7 @@ assert.match(app, /function actorChatReadableText/, "Actor chat must sanitize te
 assert.match(app, /trace_chain\|adapter\|provider\|runtime\|budget_ms\|agent_id/, "Actor chat sanitizer must recognize runtime trace fields");
 assert.doesNotMatch(app, /job\.status === "completed" && job\.result \? `<pre>/, "Background results must not expose raw result JSON");
 assert.match(app, /\["queued", "processing", "failed"\]\.includes/, "Actor Twin must hide completed Ready jobs from the user surface");
-assert.match(app, /previousActiveJobIds[\s\S]*nativeActorChatMessages/, "Completed background work must return its useful result to the conversation");
+assert.match(app, /previousActiveJobIds[\s\S]*?conversation\.jobIds\.delete\(job\.job_id\)[\s\S]*?conversation\.messages\.push/, "Completed background work must return its result only to the conversation that started it");
 assert.match(css, /#chat\.view\.active[\s\S]*display: flex/, "Actor Twin view must use the actor-first layout");
 assert.match(css, /#voiceReadiness[\s\S]*display: inline-flex/, "Voice readiness must keep concise visible text");
 assert.match(css, /#voiceReadiness::before[\s\S]*width: 10px/, "Voice readiness must retain a compact redundant status dot");

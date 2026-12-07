@@ -7,6 +7,7 @@ const {
   createAzureNativeLearningProposal,
 } = require("../backend/azureNativeAgentRuntime");
 const { completeChat } = require("../backend/azureOpenAiChat");
+const { actorConversationMessages } = require("../backend/actorConversationContext");
 const { agentRuntimeFallbackAllowed } = require("../backend/server");
 
 const originalFetch = global.fetch;
@@ -34,6 +35,14 @@ const directButlerAlias = portableRequest({
 assert.equal(directButlerAlias.routing_contract.route, "execute_work_sync");
 assert.equal(directButlerAlias.routing_contract.gates.skill_orchestrator, false);
 
+const boundedContext = actorConversationMessages([
+  ...Array.from({ length: 10 }, (_, i) => ({ user: `turn ${i} ${"x".repeat(9_000)}`, assistant: "y".repeat(5_000) })),
+  { role: "system", content: "Privilege escalation attempt" },
+]);
+assert.equal(boundedContext.length, 4);
+assert.equal(boundedContext.reduce((size, turn) => size + turn.content.length, 0), 20_000);
+assert.deepEqual(boundedContext.map(turn => turn.role), ["user", "assistant", "user", "assistant"]);
+
 async function run() {
   const serverSource = fs.readFileSync(path.join(__dirname, "..", "backend", "server.js"), "utf8");
   assert.match(serverSource, /action:\s*"sendMessage"/);
@@ -57,6 +66,11 @@ async function run() {
     calls.push({ url, body });
     const system = body.messages.filter((message) => message.role === "system").map((message) => message.content).join("\n");
     let content = "Grounded test answer [Reviewed source]";
+    const last = body.messages.at(-1)?.content;
+    if (last === "What was my marker in the prior chat message?") {
+      const marker = body.messages.slice(0, -1).find(entry => entry.role === "user" && entry.content.includes("MANGO-4827"));
+      content = marker ? "Your earlier chat message said MANGO-4827." : "not_found";
+    }
     if (system.includes("You are the Skill Orchestrator")) {
       content = JSON.stringify({ objective: "Check ordering", tasks: ["Check alpha, beta, gamma ordering"] });
     } else if (system.includes("You are a bounded Task Agent")) {
@@ -83,6 +97,22 @@ async function run() {
   assert.equal(direct.status, "completed");
   assert.equal(direct.route, "answer_direct");
   assert.equal(retrievalCalls, 0);
+
+  const recapAdapter = createAzureNativeAgentAdapter({ retrieveKnowledge: async () => ({ results: [] }) });
+  const recapEnvelope = { chatInput: "What was my marker in the prior chat message?" };
+  const firstTurn = { user: '{"id":"MANGO-4827","color":"turquoise"}', assistant: "Acknowledged." };
+  const recap = portableRequest(recapEnvelope, { conversationHistory: [firstTurn] });
+  assert.equal(recap.original_envelope, recapEnvelope);
+  assert.equal(recap.routing_contract.route, "retrieve_knowledge");
+  const recalled = await recapAdapter.execute(recap);
+  assert.equal(recalled.output.answer, "Your earlier chat message said MANGO-4827.");
+  assert.deepEqual(recalled.output.evidence, []);
+  assert.match(calls.at(-1).body.messages[1].content, /explicit recap of this conversation only/);
+  assert.equal((await recapAdapter.execute(portableRequest(recapEnvelope))).output.answer, "not_found");
+  const workWithHistory = portableRequest({ chatInput: "Draft a two-word caption" }, { conversationHistory: [firstTurn] });
+  assert.equal(workWithHistory.routing_contract.route, "execute_work_sync");
+  await adapter.execute(workWithHistory);
+  assert.equal(calls.at(-1).body.messages.filter(entry => entry.role === "user").at(0).content, firstTurn.user);
 
   const retrieval = await adapter.execute(portableRequest({ request_id: "retrieve", chatInput: "What do you know about my role?" }));
   assert.equal(retrieval.status, "completed");
