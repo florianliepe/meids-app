@@ -78,6 +78,7 @@ function deferred() {
 }
 
 function lifecycleContext(requests) {
+  const conversation = { messages: [], jobIds: new Set() };
   const state = {
     activeTwin: "twin-a",
     authSession: {
@@ -91,6 +92,7 @@ function lifecycleContext(requests) {
   };
   const context = {
     state,
+    conversation,
     staticPagesMode: false,
     authenticatedSession: () => state.authSession.status === "authenticated",
     currentWorkspaceView: () => "chat",
@@ -98,6 +100,9 @@ function lifecycleContext(requests) {
     apiRequestJson: () => requests.shift().promise,
     blockedN8nAuthContext: () => false,
     refreshN8nChatAuthorizationContext: async () => {},
+    nativeActorConversation: () => conversation,
+    actorChatReadableText: (value) => value,
+    renderNativeActorChat() {},
     renderCount: 0,
     renderActorBackgroundWork() { context.renderCount += 1; },
     console: { warn() {} },
@@ -129,6 +134,21 @@ test("a response from an old twin scope is ignored", async () => {
   await refresh;
   assert.deepEqual(context.state.actorBackgroundJobs, []);
   assert.equal(context.renderCount, 0);
+});
+
+test("a previous conversation's persisted job does not insert a chat message after reload", async () => {
+  const pending = deferred();
+  const context = lifecycleContext([pending]);
+  context.state.actorBackgroundJobs = [{ job_id: "old", status: "processing" }, { job_id: "current", status: "processing" }];
+  context.conversation.jobIds.add("current");
+  const refresh = context.refreshActorBackgroundWork();
+  pending.resolve({ jobs: [
+    { job_id: "old", status: "completed", summary: "Old job result" },
+    { job_id: "current", status: "completed", summary: "Current job result" },
+  ] });
+  await refresh;
+  assert.equal(context.state.actorBackgroundJobs.length, 2);
+  assert.deepEqual(context.conversation.messages.map(message => message.text), ["Current job result"]);
 });
 
 test("leaving chat while a poll is pending does not restart the timer", async () => {

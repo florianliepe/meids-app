@@ -1254,7 +1254,7 @@ async function retrieveForAzureNative(request, mapping = {}, options = {}) {
 }
 
 async function executeAgentRuntime(agentId, envelope, options = {}) {
-  const request = portableRequest(envelope, { agentId });
+  const request = portableRequest(envelope, { agentId, conversationHistory: options.conversationHistory });
   const pinnedProvider = options.runtimeProvider ? assertRuntimeProvider(options.runtimeProvider) : "";
   const selectedProvider = pinnedProvider || selectRuntimeProvider({
     mode: agentRuntimeMode(),
@@ -1392,7 +1392,7 @@ async function handleNativeAgentChat(req, res) {
       },
     },
   };
-  const response = await executeAgentRuntime("actor_twin", envelope, { mapping });
+  const response = await executeAgentRuntime("actor_twin", envelope, { mapping, conversationHistory: body.conversation_history });
   const traceRecords = buildTraceRecords("actor_twin", envelope, response);
   for (const record of traceRecords) await appendTrace(record, {
     knowledge_access_token: knowledgeAccessToken,

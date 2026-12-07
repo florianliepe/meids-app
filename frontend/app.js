@@ -248,7 +248,6 @@
   voiceAnswerEnabled: false,
   n8nChatLoaded: false,
   n8nChatLoading: false,
-  nativeActorChatSubmitting: false,
   n8nContextReloadTimer: null,
   n8nAuthRefreshTimer: null,
   actorBackgroundJobs: [],
@@ -407,6 +406,7 @@ async function loadAuthSession() {
 }
 
 function applyAuthState() {
+  if (state.nativeActorConversation) nativeActorConversation();
   const enabled = authEnabled();
   const authenticated = authenticatedSession();
   const identityVerified = identityVerifiedSession();
@@ -16890,21 +16890,13 @@ function nativeActorChatScope() {
   };
 }
 
-function nativeActorChatScopeKey() {
-  return nativeActorChatScope().key;
-}
-
-function nativeActorConversationId(scope = nativeActorChatScope()) {
-  const { tenantId, userId, twinId } = scope;
-  const storageKey = `meids:azure-native-conversation:v1:${tenantId}:${userId}:${twinId}`;
-  let conversationId = String(window.localStorage.getItem(storageKey) || "").trim();
-  if (!/^azchat_v1_[A-Za-z0-9][A-Za-z0-9._:-]{7,191}$/.test(conversationId)) {
+function nativeActorConversation(scope = nativeActorChatScope()) {
+  if (state.nativeActorConversation?.scopeKey !== scope.key) {
     const randomId = globalThis.crypto?.randomUUID?.()
       || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
-    conversationId = `azchat_v1_${randomId}`;
-    window.localStorage.setItem(storageKey, conversationId);
+    state.nativeActorConversation = { scopeKey: scope.key, id: `azchat_v1_${randomId}`, messages: [], turns: [], jobIds: new Set() };
   }
-  return conversationId;
+  return state.nativeActorConversation;
 }
 
 function renderN8nInteractionContext() {
@@ -17110,16 +17102,6 @@ async function ensureN8nChat() {
   }
 }
 
-function nativeActorChatMessages(scopeKey = nativeActorChatScopeKey()) {
-  if (!state.nativeActorChatMessagesByScope || typeof state.nativeActorChatMessagesByScope !== "object") {
-    state.nativeActorChatMessagesByScope = {};
-  }
-  if (!Array.isArray(state.nativeActorChatMessagesByScope[scopeKey])) {
-    state.nativeActorChatMessagesByScope[scopeKey] = [];
-  }
-  return state.nativeActorChatMessagesByScope[scopeKey];
-}
-
 function actorChatReadableText(value, fallback = "The Actor Twin returned no answer.") {
   if (value && typeof value === "object") {
     const nested = value.answer || value.summary || value.message || value.text || value.output?.answer || value.output?.summary;
@@ -17143,7 +17125,7 @@ function renderNativeActorChat() {
   const mount = $("#n8nChatMount");
   if (!mount) return;
   parkActorChatControls(mount);
-  const messages = nativeActorChatMessages();
+  const { messages, pending } = nativeActorConversation();
   mount.classList.add("native-actor-chat");
   mount.innerHTML = `
     <div class="native-chat-history" role="log" aria-live="polite" aria-label="Actor Twin conversation">
@@ -17156,8 +17138,8 @@ function renderNativeActorChat() {
     </div>
     <form class="native-chat-composer" id="nativeActorChatForm">
       <label class="sr-only" for="nativeActorChatInput">Message</label>
-      <textarea id="nativeActorChatInput" data-test-id="chat-input" rows="1" placeholder="Ask the Actor Twin..." required ${state.nativeActorChatSubmitting ? "disabled" : ""}></textarea>
-      <button class="primary icon-button" data-test-id="chat-input-send-button" type="submit" title="Send" aria-label="Send message" ${state.nativeActorChatSubmitting ? "disabled" : ""}>&#10148;</button>
+      <textarea id="nativeActorChatInput" data-test-id="chat-input" rows="1" placeholder="Ask the Actor Twin..." required ${pending ? "disabled" : ""}></textarea>
+      <button class="primary icon-button" data-test-id="chat-input-send-button" type="submit" title="Send" aria-label="Send message" ${pending ? "disabled" : ""}>&#10148;</button>
     </form>`;
   mount.querySelector("#nativeActorChatForm")?.addEventListener("submit", submitNativeActorChat);
   requestAnimationFrame(() => {
@@ -17173,12 +17155,14 @@ async function submitNativeActorChat(event) {
   const input = form.querySelector("textarea");
   const button = form.querySelector("button[type='submit']");
   const message = input?.value.trim() || "";
-  if (!message || !state.activeTwin || state.nativeActorChatSubmitting) return;
+  if (!message || !state.activeTwin) return;
   const requestScope = nativeActorChatScope();
-  const requestScopeKey = requestScope.key;
-  const requestMessages = nativeActorChatMessages(requestScopeKey);
-  const conversationId = nativeActorConversationId(requestScope);
-  state.nativeActorChatSubmitting = true;
+  const conversation = nativeActorConversation(requestScope);
+  if (conversation.pending) return;
+  const requestMessages = conversation.messages;
+  const conversationId = conversation.id;
+  const stillCurrent = () => conversation === nativeActorConversation();
+  conversation.pending = true;
   requestMessages.push({ role: "user", text: message });
   input.value = "";
   input.disabled = true;
@@ -17189,11 +17173,7 @@ async function submitNativeActorChat(event) {
   let restoreDraft = false;
   try {
     await ensureFreshKnowledgeAccessContext();
-    if (requestScopeKey !== nativeActorChatScopeKey()) {
-      const scopeError = new Error("The active twin changed before the message was sent. Send it again in the intended twin.");
-      scopeError.code = "actor_scope_changed";
-      throw scopeError;
-    }
+    if (!stillCurrent()) return;
     const authorizationHeaders = knowledgeAccessHeaders();
     const requestId = `chat_${globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`}`;
     const result = await apiRequestJson("/api/agents/chat", {
@@ -17202,54 +17182,57 @@ async function submitNativeActorChat(event) {
       body: JSON.stringify({
         twin_id: requestScope.twinId,
         message,
+        conversation_history: conversation.turns,
         conversation_id: conversationId,
         request_id: requestId,
       }),
     });
+    if (!stillCurrent()) return;
     const response = result.response || result;
     const output = response.output || {};
     if (response.status === "queued" || output.enqueue_required) {
-      if (requestScopeKey !== nativeActorChatScopeKey()) {
-        const scopeError = new Error("The active twin changed before background work was queued. Send the task again in the intended twin.");
-        scopeError.code = "actor_scope_changed";
-        throw scopeError;
-      }
       const queued = await apiRequestJson("/api/agents/work", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authorizationHeaders },
         body: JSON.stringify({ twin_id: requestScope.twinId, message, session_id: conversationId }),
       });
+      if (!stillCurrent()) return;
+      conversation.jobIds.add(queued.job_id);
       requestMessages.push({ role: "assistant", text: "I started this as background work. You can keep using the chat while it runs." });
-      if (requestScopeKey === nativeActorChatScopeKey()) {
-        state.actorBackgroundJobs = [queued, ...(state.actorBackgroundJobs || []).filter((job) => job.job_id !== queued.job_id)];
-        renderActorBackgroundWork();
-        scheduleActorBackgroundWorkPolling();
-      }
+      state.actorBackgroundJobs = [queued, ...(state.actorBackgroundJobs || []).filter((job) => job.job_id !== queued.job_id)];
+      renderActorBackgroundWork();
+      scheduleActorBackgroundWorkPolling();
     } else {
+      const answer = actorChatReadableText(output.answer || output.summary);
       requestMessages.push({
         role: "assistant",
-        text: actorChatReadableText(output.answer || output.summary),
+        text: answer,
         evidence: output.evidence || [],
       });
+      if (response.status === "completed" && typeof answer === "string" && answer.trim()) {
+        conversation.turns = [...conversation.turns.slice(-5), { user: message.slice(0, 8_000), assistant: answer.slice(0, 2_000) }];
+      }
     }
     if (status) status.textContent = "Talk or type a message.";
   } catch (error) {
+    if (!stillCurrent()) return;
     if (Number(error.status || 0) === 401 || blockedN8nAuthContext(error.details || error.message)) {
       await recoverN8nAuthContext();
+      if (!stillCurrent()) return;
       requestMessages.push({ role: "assistant", text: "Your session was renewed. Your message was not replayed; please send it again." });
       restoreDraft = true;
-    } else if (error.code === "actor_scope_changed") {
-      requestMessages.push({ role: "assistant", text: error.message });
     } else {
       requestMessages.push({ role: "assistant", text: `I could not complete that request. ${compactError(error.message)}` });
       if (status) status.textContent = "Request failed. Try again or narrow the request.";
     }
   } finally {
-    state.nativeActorChatSubmitting = false;
-    renderNativeActorChat();
-    const nextInput = $("#nativeActorChatInput");
-    if (restoreDraft && requestScopeKey === nativeActorChatScopeKey() && nextInput) nextInput.value = message;
-    nextInput?.focus();
+    conversation.pending = false;
+    if (stillCurrent()) {
+      renderNativeActorChat();
+      const nextInput = $("#nativeActorChatInput");
+      if (restoreDraft && nextInput) nextInput.value = message;
+      nextInput?.focus();
+    }
   }
 }
 
@@ -17368,8 +17351,10 @@ async function refreshActorBackgroundWork() {
       .map((job) => job.job_id));
     const nextJobs = Array.isArray(result.jobs) ? result.jobs : [];
     const completed = nextJobs.filter((job) => job.status === "completed" && previousActiveJobIds.has(job.job_id));
+    const conversation = nativeActorConversation();
     completed.forEach((job) => {
-      nativeActorChatMessages().push({
+      if (!conversation.jobIds.delete(job.job_id)) return;
+      conversation.messages.push({
         role: "assistant",
         text: actorChatReadableText(job.summary || job.result, "The background task finished."),
       });
